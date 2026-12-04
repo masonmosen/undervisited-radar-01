@@ -1,60 +1,28 @@
-# Undervisited Radar -- rank the next Roblox breakout.
-#
-# Reads one snapshot (JSON) from the input directory and writes a ranked
-# list of at most 10 eligible game ids (visits < 25,000) to the output
-# directory.  Standard library only, fully deterministic.
-#
-# Method
-# ------
-# A game breaks out when its visits reach 100,000 within 30 days after the
-# snapshot.  No game is anywhere near that pace today (the fastest recent
-# pace in the practice data is still under half of what is needed), so a
-# breakout is a bet on sustained acceleration, not on current volume.
-#
-# For each eligible game we estimate two numbers, from a winsorized
-# daily series (each day capped at 3x the median nonzero day, so one
-# freak day cannot fake a climb):
-#
-#   r_use   -- its daily log-growth rate, from a least-squares fit of
-#              log(daily_visits + 1) against day over the days with
-#              nonzero visits.  The estimate is shrunk toward zero by
-#              nz / (nz + 3), where nz is the number of nonzero days, so a
-#              three-day-old launch does not outrank a two-week steady
-#              climber on the strength of three noisy points.
-#   r_need  -- the daily log-growth rate the game *would need*, starting
-#              from its recent level, for its visits to reach 100,000 in
-#              30 days (geometric growth, solved by bisection).
-#
-# The core score is the margin r_use - r_need: how much faster the game is
-# already growing than it must grow.  Three staying-power signals adjust
-# it, because a spike that fades is worth less than steady growth:
-#
-#   + favorites share (log ratio against a 5% baseline),
-#   + average session length (capped at 25 minutes),
-#   + the R^2 of the log-linear fit (a clean exponential climb scores
-#     above a jagged one),
-#   + a spike penalty (recent 3-day mean vs the window peak),
-#   - a fading-spike penalty (a peak day in the past that towers over
-#     its own baseline while the latest day has already decayed),
-#   - an age penalty for games older than 60 days (no practice breakout
-#     is older than 59 days; old games almost never re-accelerate).
-#
-# Week type is inferred from the whole platform, since the snapshot never
-# says it: the median second-half / first-half growth of eligible games,
-# and the same median over established (>= 25,000 visits) games.  A viral
-# week drifts up everywhere, a quiet week drifts down, and a week where
-# nothing broke out is slower and weaker still.  The medians set both the
-# list size (viral 10, normal 7, quiet 3) and the empty-list gate: when
-# both medians sit well below quiet-week levels, nothing is likely to
-# break out, and the program answers with an empty list rather than
-# spending picks that can only score zero.
-#
-# I/O
-# ---
-# Input and output directories come from MAKEFUN_INPUT_DIR and
-# MAKEFUN_OUTPUT_DIR, falling back to /input and /output.  The program
-# reads the single *.in file in the input directory and writes
-# <id>.out (same stem) in the output directory.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank the Roblox games most likely to pass 100k visits.
+
+Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from the single
+.in file in the input directory and writes {"ranked": [...]} to the matching
+.out file in the output directory.
+
+Method, in one paragraph: for every game under 25,000 total visits we
+estimate how fast its daily visits are really growing and how fast they
+would need to grow for the game to reach 100,000 visits within 30 days.
+The gap between the two rates is the core score. The observed rate comes
+from a least-squares fit of log daily visits on the nonzero days of a
+winsorized daily series, shrunk toward zero when few nonzero days exist.
+The required rate is found by bisection on a geometric-growth sum starting
+from the recent daily level. Small bonuses reward a high favorites share,
+long average sessions and a clean log-linear fit; a fading one-day spike
+and a release more than 60 days old are penalized. How many games we list
+depends on the week the whole platform is having, judged from the median
+growth of all eligible games: viral weeks list up to 10, normal weeks up
+to 7, quiet weeks up to 3, and a week whose platform medians are all far
+below quiet-week levels lists nothing at all.
+
+Only the standard library is used. The output is deterministic: ties are
+broken by game id, and the same input always produces the same bytes.
+"""
 
 import json
 import math
@@ -62,216 +30,258 @@ import os
 import statistics
 import sys
 
-TARGET = 100000
+TARGET_VISITS = 100000
 ELIGIBLE_MAX = 25000
 HORIZON_DAYS = 30
 
-# Week-type medians (second-half / first-half daily growth).
-GATE_MED_ELIGIBLE = 1.02   # below this, and old games below 0.89: no breakouts
-GATE_MED_OLD = 0.89
-VIRAL_MED = 1.40           # at or above: viral week, list 10
-NORMAL_MED = 1.08          # at or above: normal week, list 7; else quiet, list 3
-LIST_VIRAL = 10
-LIST_NORMAL = 7
-LIST_QUIET = 3
+# Week-type cutoffs on the platform median of the raw (unshrunk) growth
+# rate. Judged on the raw median so the week call does not move when the
+# per-game shrinkage changes. Viral weeks sit near +0.03, normal weeks
+# near 0 to +0.01, quiet weeks near -0.004 to -0.008.
+VIRAL_MEDIAN = 0.020
+NORMAL_MEDIAN = -0.002
 
-# Score weights (fitted on the 12 public practice snapshots).
-SHRINK_K = 3.0             # evidence shrinkage for the growth-rate estimate
-LEVEL_LAST3_W = 0.5        # recent level = w * last3 + (1 - w) * last7
-W_FAV = 0.02               # log favorites-share bonus
-W_SESS = 0.002             # per-minute session bonus (capped at 25 min)
-W_R2 = 0.10                # log-fit consistency bonus
-W_SPIKE = 0.10             # recent-mean / peak bonus
-W_FADE = 0.08              # fading one-day-spike penalty (see score_game)
-W_AGE = 0.20               # log age penalty above 60 days
-MIN_SCORE = -0.10          # picks must score above this
+# A week with nothing breaking out sits far below a quiet week on every
+# platform median. Two of the three medians below their cutoff means empty.
+EMPTY_RUSE = -0.007
+EMPTY_RAW = -0.011
+EMPTY_RATIO = -0.011
+
+# Score pieces.
+SHRINK_K = 9.0
+CAP_VIRAL = 10
+CAP_NORMAL = 7
+CAP_QUIET = 3
+FAVORITE_BASE = 0.04
+FAVORITE_COEF = 1.2
+FAVORITE_CAP = 0.04
+SESSION_BASE = 12.0
+SESSION_COEF = 0.006
+SESSION_CAP = 0.015
+FIT_COEF = 0.02
+SPIKE_COEF = 0.08
+SPIKE_RATIO = 3.0
+SPIKE_DECAY = 0.7
+OLD_AGE_DAYS = 60
+OLD_AGE_PENALTY = 0.12
+MIN_SCORE = -0.02
 
 
 def median(values):
+    """Median of a list, 0.0 when it is empty."""
     return statistics.median(values) if values else 0.0
 
 
-def log_slope_nonzero(daily):
-    """Least-squares slope of log(v + 1) vs day, over nonzero days only.
+def winsorize(daily):
+    """Cap each day at 3x the median of the nonzero days.
 
-    Returns 0.0 when fewer than two days have visits: a single day of
-    history carries no growth information.
-    """
-    pts = [(i, math.log(v + 1.0)) for i, v in enumerate(daily) if v > 0]
-    n = len(pts)
-    if n < 2:
-        return 0.0
-    sx = sum(p[0] for p in pts)
-    sy = sum(p[1] for p in pts)
-    sxx = sum(p[0] * p[0] for p in pts)
-    sxy = sum(p[0] * p[1] for p in pts)
-    den = n * sxx - sx * sx
-    if den == 0:
-        return 0.0
-    return (n * sxy - sx * sy) / den
-
-
-def log_fit_r2(daily):
-    """R^2 of the log-linear fit over nonzero days (0 when undefined)."""
-    pts = [(i, math.log(v + 1.0)) for i, v in enumerate(daily) if v > 0]
-    if len(pts) < 3:
-        return 0.0
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    sxy = sum((x - mx) * (y - my) for x, y in pts)
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    if sxx == 0 or syy == 0:
-        return 0.0
-    return (sxy * sxy) / (sxx * syy)
-
-
-def needed_rate(level, gap):
-    """Daily log-growth rate r with level * (e^(30r) - 1) / r == gap.
-
-    Bisection on r in [-0.04, 0.60].  A level already covering the gap in
-    30 flat days needs a negative rate; a zero level can never get there.
-    """
-    if level <= 0:
-        return 0.60
-    if level * HORIZON_DAYS >= gap:
-        return -0.05
-    lo, hi = -0.04, 0.60
-    for _ in range(30):
-        mid = (lo + hi) / 2.0
-        if abs(mid) < 1e-9:
-            total = level * HORIZON_DAYS
-        else:
-            total = level * (math.exp(HORIZON_DAYS * mid) - 1.0) / mid
-        if total < gap:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2.0
-
-
-def half_growth(game):
-    """(second-half daily sum + 1) / (first-half daily sum + 1)."""
-    daily = game["daily_visits"]
-    h = len(daily) // 2
-    return (sum(daily[h:]) + 1.0) / (sum(daily[:h]) + 1.0)
-
-
-def week_medians(games):
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX]
-    old = [g for g in games if g["visits"] >= ELIGIBLE_MAX]
-    return median([half_growth(g) for g in eligible]), median([half_growth(g) for g in old])
-
-
-def winsorized(daily, cap_mult=3.0):
-    """Daily visits with single-day outliers capped.
-
-    A one-day spike (a game featured for a day, then fading) inflates
-    both the log-growth slope and the recent level, so the raw series
-    makes a fading spike look like sustained acceleration.  Capping
-    each day at cap_mult times the median nonzero day keeps a genuine
-    exponential climb (whose recent days sit near the cap) almost
-    intact while cutting a lone spike day down to size.
+    One-day explosions stop dominating the slope, the fit and the recent
+    level, while the shape of the series is otherwise untouched.
     """
     nonzero = [v for v in daily if v > 0]
     if not nonzero:
         return list(daily)
-    cap = cap_mult * median(nonzero)
+    cap = 3.0 * statistics.median(nonzero)
     return [v if v <= cap else cap for v in daily]
 
 
+def log_fit(daily):
+    """Least-squares slope and R^2 of log visits on the nonzero days.
+
+    Returns (slope, r_squared, nonzero_day_count). A series with fewer
+    than two nonzero days has no slope at all.
+    """
+    points = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
+    n = len(points)
+    if n < 2:
+        return 0.0, 0.0, n
+    mean_x = sum(p[0] for p in points) / n
+    mean_y = sum(p[1] for p in points) / n
+    sxx = sum((p[0] - mean_x) ** 2 for p in points)
+    if sxx == 0:
+        return 0.0, 0.0, n
+    sxy = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points)
+    slope = sxy / sxx
+    sst = sum((p[1] - mean_y) ** 2 for p in points)
+    if sst == 0:
+        return slope, 0.0, n
+    sse = sum((p[1] - (mean_y + slope * (p[0] - mean_x))) ** 2 for p in points)
+    return slope, max(0.0, 1.0 - sse / sst), n
+
+
+def required_rate(recent, visits):
+    """Daily growth rate needed to reach TARGET_VISITS in HORIZON_DAYS.
+
+    Starting from `recent` visits a day, growing geometrically, the visits
+    over the next 30 days must cover the gap to 100,000. Solved by
+    bisection on the rate in [0, 3]; 9.9 means unreachable even at 3x a day.
+    """
+    gap = TARGET_VISITS - visits
+    if gap <= 0:
+        return 0.0
+    if recent <= 0:
+        return 9.9
+
+    def total(rate):
+        amount = 0.0
+        level = float(recent)
+        for _ in range(HORIZON_DAYS):
+            level *= 1.0 + rate
+            amount += level
+            if amount >= gap:
+                break
+        return amount
+
+    if total(3.0) < gap:
+        return 9.9
+    low, high = 0.0, 3.0
+    for _ in range(60):
+        mid = (low + high) / 2.0
+        if total(mid) < gap:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2.0
+
+
+def spike_penalty(daily):
+    """Penalty for a one-day spike that has already faded.
+
+    Only when the peak day is not the last day, the peak is more than
+    SPIKE_RATIO times the median of the nonzero days before it, and the
+    last day has fallen to at most SPIKE_DECAY of the peak. The penalty
+    grows with log(peak / pre-peak baseline) and with how far the series
+    has fallen from the peak.
+    """
+    peak = max(daily)
+    if peak <= 0:
+        return 0.0
+    peak_day = daily.index(peak)
+    if peak_day >= len(daily) - 1:
+        return 0.0
+    before = [v for v in daily[:peak_day] if v > 0]
+    if not before:
+        return 0.0
+    baseline = statistics.median(before)
+    if baseline <= 0 or peak <= SPIKE_RATIO * baseline:
+        return 0.0
+    last = daily[-1]
+    if last > SPIKE_DECAY * peak:
+        return 0.0
+    decay = 1.0 - last / peak
+    return SPIKE_COEF * math.log(peak / baseline) * decay
+
+
+def recent_level(daily):
+    """The daily level the required-rate calculation starts from.
+
+    The last day's winsorized visits, falling back to the mean of the
+    nonzero days when the last day is zero.
+    """
+    if daily and daily[-1] > 0:
+        return daily[-1]
+    nonzero = [v for v in daily if v > 0]
+    if not nonzero:
+        return 0.0
+    return sum(nonzero) / len(nonzero)
+
+
 def score_game(game):
-    """Margin over the growth rate the game needs, plus staying power."""
-    daily = winsorized(game["daily_visits"])
-    n = len(daily)
-    last3 = sum(daily[-3:]) / 3.0
-    last7 = sum(daily[-7:]) / 7.0 if n >= 7 else sum(daily) / float(n)
-    level = LEVEL_LAST3_W * last3 + (1.0 - LEVEL_LAST3_W) * last7
+    """Score one eligible game; higher means likelier to break out.
 
-    nz = sum(1 for v in daily if v > 0)
-    raw_rate = log_slope_nonzero(daily)
-    rate = raw_rate * (nz / (nz + SHRINK_K))
+    Returns (score, observed_rate) so the caller can also use the rate
+    for the platform medians.
+    """
+    daily = winsorize(game["daily_visits"])
+    slope, r2, n_nonzero = log_fit(daily)
+    # Shrink the slope toward zero when only a few days carry signal.
+    # A launch with two or three days of history can show a huge raw
+    # slope that is mostly noise; with K = 9 a two-day history keeps under
+    # a fifth of its slope, while a full 14-day history keeps 60%.
+    observed = slope * (n_nonzero / (n_nonzero + SHRINK_K)) if n_nonzero else 0.0
+    needed = required_rate(recent_level(daily), game["visits"])
+    score = observed - needed
 
-    need = needed_rate(level, TARGET - game["visits"])
-    score = rate - need
-
-    fav_share = game["favorites"] / max(1, game["visits"])
-    score += W_FAV * math.log(max(0.005, min(0.30, fav_share)) / 0.05)
-    score += W_SESS * min(25.0, game["avg_session_min"])
-    score += W_R2 * log_fit_r2(daily)
-
-    peak = max(daily) if daily else 0
-    spike = (last3 / peak) if peak > 0 else 1.0
-    score += W_SPIKE * (spike - 0.7)
-
-    # Fading-spike penalty: when the peak day sits in the past, towers
-    # over the days before it, and the latest day has already fallen
-    # well below it, the game is a one-day feature fading out, not a
-    # climb.  The penalty grows with how far the peak stands above its
-    # own baseline and with how far the last day has decayed from it.
-    raw = game["daily_visits"]
-    pk = max(raw) if raw else 0
-    if pk > 0:
-        pk_i = raw.index(pk)
-        before = [v for v in raw[:pk_i] if v > 0]
-        base = median(before) if before else 0.0
-        if pk_i < len(raw) - 1 and base > 0 and pk > 3 * base:
-            decay = raw[-1] / pk
-            score -= W_FADE * math.log(pk / base) * max(0.0, 0.8 - decay)
-
-    age = game["days_since_release"]
-    if age > 60:
-        score -= W_AGE * math.log(age / 60.0)
-    return score
+    fav_ratio = game["favorites"] / game["visits"] if game["visits"] > 0 else 0.0
+    score += min(FAVORITE_CAP, FAVORITE_COEF * max(0.0, fav_ratio - FAVORITE_BASE))
+    session = game["avg_session_min"]
+    score += min(SESSION_CAP, SESSION_COEF * max(0.0, session - SESSION_BASE))
+    score += FIT_COEF * r2
+    score -= spike_penalty(daily)
+    if game["days_since_release"] > OLD_AGE_DAYS:
+        score -= OLD_AGE_PENALTY
+    return score, observed, slope
 
 
-def rank_games(snapshot):
-    games = snapshot["games"]
-    med_eligible, med_old = week_medians(games)
-
-    # Nothing-breaks-out gate: both platform medians far below quiet-week
-    # levels.  An empty list is the only answer that scores on such a week.
-    if med_eligible < GATE_MED_ELIGIBLE and med_old < GATE_MED_OLD:
+def rank_games(games):
+    """Rank the eligible games of one snapshot, best first."""
+    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX]
+    if not eligible:
         return []
-
-    if med_eligible >= VIRAL_MED:
-        limit = LIST_VIRAL
-    elif med_eligible >= NORMAL_MED:
-        limit = LIST_NORMAL
-    else:
-        limit = LIST_QUIET
-
     scored = []
-    for game in games:
-        if game["visits"] >= ELIGIBLE_MAX:
-            continue
-        scored.append((score_game(game), game["id"]))
-    # Highest score first; id breaks ties so the order is deterministic.
+    observed_rates = []
+    raw_slopes = []
+    recent_ratios = []
+    for game in eligible:
+        score, observed, slope = score_game(game)
+        scored.append((score, game["id"]))
+        observed_rates.append(observed)
+        raw_slopes.append(slope)
+        daily = winsorize(game["daily_visits"])
+        early = [v for v in daily[:3] if v > 0]
+        late = [v for v in daily[-3:] if v > 0]
+        if early and late and len(daily) > 1:
+            recent_ratios.append(
+                math.log(statistics.mean(late) / statistics.mean(early))
+                / (len(daily) - 3.0 if len(daily) > 3 else 1.0)
+            )
+    med_observed = median(observed_rates)
+    med_raw = median(raw_slopes)
+    med_ratio = median(recent_ratios)
+    below = sum(
+        [
+            med_observed < EMPTY_RUSE,
+            med_raw < EMPTY_RAW,
+            med_ratio < EMPTY_RATIO,
+        ]
+    )
+    if below >= 2:
+        return []
+    # The week type is read off the raw platform median, not the shrunk
+    # one, so it stays put when the per-game shrinkage is retuned.
+    if med_raw >= VIRAL_MEDIAN:
+        cap = CAP_VIRAL
+    elif med_raw >= NORMAL_MEDIAN:
+        cap = CAP_NORMAL
+    else:
+        cap = CAP_QUIET
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for s, gid in scored[:limit] if s > MIN_SCORE]
+    return [game_id for score, game_id in scored if score >= MIN_SCORE][:cap]
+
+
+def find_dirs():
+    """Input/output directories: env vars first, /input and /output next."""
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    return in_dir, out_dir
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-
-    in_files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if not in_files:
+    in_dir, out_dir = find_dirs()
+    inputs = sorted(
+        name for name in os.listdir(in_dir) if name.endswith(".in")
+    )
+    if not inputs:
         return 1
-    in_name = in_files[0]
+    in_name = inputs[0]
     in_path = os.path.join(in_dir, in_name)
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-
-    ranked = rank_games(snapshot)
-
-    stem = in_name[:-3] if in_name.endswith(".in") else in_name
+    with open(in_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    ranked = rank_games(snapshot.get("games", []))
+    out_name = in_name[:-3] + ".out"
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, stem + ".out")
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": ranked}, ensure_ascii=True) + "\n")
+    with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n")
     return 0
 
 

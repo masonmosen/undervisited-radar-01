@@ -1,72 +1,89 @@
-# Undervisited Radar — Rank the Next Roblox Breakout
+# Undervisited Radar
 
-Entry for the make.fun bounty
-`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`: given one
-snapshot of Roblox games, rank the under-25,000-visit games most likely to
-pass 100,000 visits within the next 30 days. Python 3.13, standard library
-only, deterministic.
+Rank the Roblox games most likely to pass 100,000 total visits within 30
+days — using only the snapshot in front of us, with no network and no
+third-party packages.
 
-## Files
+## How it works
 
-- `main.py` — the entry. Reads the single `*.in` file from
-  `MAKEFUN_INPUT_DIR` (or `/input`) and writes `<id>.out` to
-  `MAKEFUN_OUTPUT_DIR` (or `/output`).
-- `LICENSE` — MIT.
+For every game under 25,000 total visits, the program compares two daily
+growth rates:
 
-## Method
+- **Observed rate (`r_use`).** The daily visit series is first winsorized:
+  each day is capped at 3× the median of the nonzero days, so a single
+  freak day cannot drive the whole estimate. A least-squares line is then
+  fitted to log daily visits on the nonzero days, and its slope is shrunk
+  toward zero by `n / (n + 9)`, where `n` is the number of nonzero days.
+  A launch with two days of history keeps under a fifth of its raw slope;
+  a full 14-day history keeps 60%.
+- **Required rate (`r_need`).** Starting from the recent daily level (the
+  last winsorized day, or the mean of the nonzero days when the last day
+  is zero), how fast would daily visits have to grow, geometrically, for
+  the game's total to reach 100,000 within 30 days? Solved by bisection.
 
-No game is anywhere near breakout pace at snapshot time — even the fastest
-recent pace in the practice data is under half of what is needed — so a
-breakout is a bet on sustained acceleration, not on current volume.
+The core score is the **margin**, `r_use - r_need`: how much faster a game
+is already growing than it needs to. Three small bonuses are added — a
+high favorites-to-visits share, a long average session, and a clean
+log-linear fit — and two penalties subtracted: one for a one-day spike
+that has already faded (peak not on the last day, over 3× the pre-peak
+median, last day down to at most 70% of the peak; penalty `0.08 ·
+log(peak / baseline) · decay`), and a flat penalty for games released
+more than 60 days ago.
 
-For each eligible game the program estimates two daily log-growth rates:
+## How many games to list
 
-- `r_use`: least-squares slope of `log(daily_visits + 1)` over the days
-  with nonzero visits, shrunk toward zero by `nz / (nz + 3)` so a
-  three-day-old launch does not outrank a two-week steady climber on
-  three noisy points.
-- `r_need`: the rate the game would need, starting from its recent level
-  (`0.5 * last3 + 0.5 * last7`), for geometric growth to carry its visits
-  to 100,000 in 30 days (solved by bisection).
+The week the whole platform is having is read off the median growth of
+all eligible games (raw, unshrunk slope, so the call does not move when
+the per-game shrinkage is retuned):
 
-The core score is the margin `r_use - r_need`, adjusted by staying-power
-signals: favorites share (log ratio against a 5% baseline), average
-session length (capped at 25 min), the R² of the log-linear fit (a clean
-exponential climb beats a jagged one), a spike penalty (recent 3-day mean
-vs window peak), and an age penalty above 60 days (no practice breakout
-is older than 59 days).
+| Platform median | Week type | Picks, at most |
+| --- | --- | --- |
+| ≥ 0.020 | viral | 10 |
+| ≥ −0.002 | normal | 7 |
+| otherwise | quiet | 3 |
 
-Week type is inferred from the platform, never stated in the snapshot:
-the median second-half / first-half growth of eligible games and of
-established (≥ 25,000 visits) games. A viral week drifts up everywhere,
-a quiet week drifts down, and a week where nothing broke out is slower
-and weaker still. The medians set the list size (viral 10, normal 7,
-quiet 3) and the empty-list gate: when both medians sit well below
-quiet-week levels, the program answers `[]`, the only answer that scores
-on a no-breakout week.
+A week where nothing breaks out is weaker still: if at least two of the
+three platform medians (shrunk rate, raw rate, recent-vs-early log ratio)
+sit far below quiet-week levels, the program outputs an empty list.
+Listing games in a dead week scores 0, so saying nothing is the right
+call.
 
-Weights were fitted on the 12 public practice snapshots and checked with
-leave-one-case-out re-tuning (held-out cases pass at bar 0.4 in 7 of 12,
-at bar 0.2 in 10 of 12).
+Only games scoring at least −0.02 make the list, and ties are broken by
+game id, so the output is fully deterministic.
 
-## Practice results (kit checker, bar 0.4)
+## Running it
 
-12 of 13 examples pass — **92 / 100 points**:
+```sh
+python3.13 main.py
+```
 
-| case | score | case | score | case | score |
-| ---- | ----- | ---- | ----- | ---- | ----- |
-| ex1  | 1.000 | p05  | 0.412 | p09  | 0.616 |
-| p01  | 0.000 | p06  | 0.445 | p10  | 1.000 |
-| p02  | 0.765 | p07  | 0.583 | p11  | 1.000 |
-| p03  | 0.765 | p08  | 0.936 | p12  | 1.000 |
-| p04  | 0.504 |      |       |      |       |
+The program reads the single `.in` file in the input directory and
+writes `<id>.out` with `{"ranked": [...]}` to the output directory.
+Directories come from `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` when
+set, otherwise `/input` and `/output`. Python 3.13, standard library
+only, about 0.1 s per snapshot.
 
-p01 misses: its second breakout is a 3-day-old game whose last three days
-were declining at snapshot time — a latent riser nothing in the snapshot
-shows. Runtime is ~50 ms per case (cap 2 s).
+## Measured on the practice snapshots
 
-## Rebuild note
+Scored with the kit checker (bar 0.4 on the practice weeks, 1.0 on the
+sponsor example):
 
-This repository was rebuilt from scratch in a fresh session: the previous
-entry was deleted and `main.py`, `LICENSE`, and `README.md` were rewritten
-line by line. No code was copied from any earlier submission.
+| Case | Score | Case | Score | Case | Score |
+| --- | --- | --- | --- | --- | --- |
+| ex1 | 1.0000 | p05 | 0.4483 | p09 | 0.7670 |
+| p01 | 0.2961 | p06 | 0.6891 | p10 | 1.0000 |
+| p02 | 0.4693 | p07 | 0.6500 | p11 | 1.0000 |
+| p03 | 0.7654 | p08 | 0.8701 | p12 | 1.0000 |
+| p04 | 0.5546 | | | | |
+
+Total **9.51 / 13**, 12 of 13 cases passing (92 / 100 dev points). The
+one miss, p01, is a quiet week whose second breakout was flat at the
+snapshot (ranked 48th by every parameter setting tried) — the kind of
+late riser nothing in the snapshot shows. Leave-one-out cross-validation
+over the same grid holds 12 of 13 passes (total 9.36), and synthetic
+quiet / viral / nothing-broke-out weeks built from the rules score 0.72,
+1.00 and 1.00.
+
+## License
+
+MIT — see `LICENSE`.
