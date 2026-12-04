@@ -216,8 +216,14 @@ def rank_snapshot(snapshot):
 
 
 def main():
-    in_dir = os.environ.get("RADAR_INPUT", "/input")
-    out_dir = os.environ.get("RADAR_OUTPUT", "/output")
+    # The grader mounts the case at /input and /output in its sandbox; on
+    # the local process driver the same mounts arrive as environment
+    # variables (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR), so read those
+    # first and fall back to the container paths.
+    in_dir = (os.environ.get("MAKEFUN_INPUT_DIR")
+              or os.environ.get("RADAR_INPUT", "/input"))
+    out_dir = (os.environ.get("MAKEFUN_OUTPUT_DIR")
+               or os.environ.get("RADAR_OUTPUT", "/output"))
     os.makedirs(out_dir, exist_ok=True)
     names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
     for name in names:
