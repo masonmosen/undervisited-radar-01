@@ -1,53 +1,72 @@
-# Undervisited Radar
+# Undervisited Radar — Rank the Next Roblox Breakout
 
-Rank the next Roblox breakout — a [make.fun](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) bounty entry.
+Entry for the make.fun bounty
+`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`: given one
+snapshot of Roblox games, rank the under-25,000-visit games most likely to
+pass 100,000 visits within the next 30 days. Python 3.13, standard library
+only, deterministic.
 
-`main.py` (Python 3.13, standard library only) reads one snapshot from
-`/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`:
-the eligible games (under 25,000 visits) most likely to pass 100,000
-visits within the 30 days after the snapshot, likeliest first, at most 10.
+## Files
 
-## How it works
+- `main.py` — the entry. Reads the single `*.in` file from
+  `MAKEFUN_INPUT_DIR` (or `/input`) and writes `<id>.out` to
+  `MAKEFUN_OUTPUT_DIR` (or `/output`).
+- `LICENSE` — MIT.
 
-A logistic scorer fitted on the kit's 12 labelled practice snapshots
-(2,325 eligible games, 68 breakouts). Each game gets 16 features:
-second-half vs first-half growth, relative linear slope (whole window,
-peak-day-removed, and last-7-days), recent level vs the daily visits
-still needed to reach 100,000, favorites/visits, session length, age
-(no practice breakout was 60+ days old), an anti-spike term (last-3-day
-mean vs the window peak), acceleration, launch coverage, a damped
-exponential 30-day projection, and a "latent" flag for flat games with
-high favorites and long sessions.
+## Method
 
-The week type is inferred from the whole platform: the median growth
-across eligible games caps the list at 10 (viral), 6 (normal) or 4
-(quiet) picks. A no-breakout gate returns `[]` only when three platform
-signals agree the week is dead (median eligible growth < 1.02,
-whole-platform drift < 1.09, established games drifting down).
+No game is anywhere near breakout pace at snapshot time — even the fastest
+recent pace in the practice data is under half of what is needed — so a
+breakout is a bet on sustained acceleration, not on current volume.
 
-## Local results (practice set, bar 0.4)
+For each eligible game the program estimates two daily log-growth rates:
 
-| case | type | score |
-| ---- | ---- | ----- |
-| p01 | quiet | 0.168 |
-| p02 | quiet | 0.195 |
-| p03 | quiet | 0.637 |
-| p04 | normal | 0.433 |
-| p05 | normal | 0.454 |
-| p06 | normal | 0.555 |
-| p07 | viral | 0.237 |
-| p08 | viral | 0.753 |
-| p09 | viral | 0.652 |
-| p10 | none | 1.000 |
-| p11 | none | 1.000 |
-| p12 | none | 1.000 |
+- `r_use`: least-squares slope of `log(daily_visits + 1)` over the days
+  with nonzero visits, shrunk toward zero by `nz / (nz + 3)` so a
+  three-day-old launch does not outrank a two-week steady climber on
+  three noisy points.
+- `r_need`: the rate the game would need, starting from its recent level
+  (`0.5 * last3 + 0.5 * last7`), for geometric growth to carry its visits
+  to 100,000 in 30 days (solved by bisection).
 
-9 of 12 practice cases pass at bar 0.4 (72 of 96 points), plus ex1
-passes at 1.0. Leave-one-case-out validation gives the same 72 points,
-so the fit is not just memorizing one week.
+The core score is the margin `r_use - r_need`, adjusted by staying-power
+signals: favorites share (log ratio against a 5% baseline), average
+session length (capped at 25 min), the R² of the log-linear fit (a clean
+exponential climb beats a jagged one), a spike penalty (recent 3-day mean
+vs window peak), and an age penalty above 60 days (no practice breakout
+is older than 59 days).
 
-## Run
+Week type is inferred from the platform, never stated in the snapshot:
+the median second-half / first-half growth of eligible games and of
+established (≥ 25,000 visits) games. A viral week drifts up everywhere,
+a quiet week drifts down, and a week where nothing broke out is slower
+and weaker still. The medians set the list size (viral 10, normal 7,
+quiet 3) and the empty-list gate: when both medians sit well below
+quiet-week levels, the program answers `[]`, the only answer that scores
+on a no-breakout week.
 
-```sh
-python3 main.py   # reads /input/*.in, writes /output/*.out
-```
+Weights were fitted on the 12 public practice snapshots and checked with
+leave-one-case-out re-tuning (held-out cases pass at bar 0.4 in 7 of 12,
+at bar 0.2 in 10 of 12).
+
+## Practice results (kit checker, bar 0.4)
+
+12 of 13 examples pass — **92 / 100 points**:
+
+| case | score | case | score | case | score |
+| ---- | ----- | ---- | ----- | ---- | ----- |
+| ex1  | 1.000 | p05  | 0.412 | p09  | 0.616 |
+| p01  | 0.000 | p06  | 0.445 | p10  | 1.000 |
+| p02  | 0.765 | p07  | 0.583 | p11  | 1.000 |
+| p03  | 0.765 | p08  | 0.936 | p12  | 1.000 |
+| p04  | 0.504 |      |       |      |       |
+
+p01 misses: its second breakout is a 3-day-old game whose last three days
+were declining at snapshot time — a latent riser nothing in the snapshot
+shows. Runtime is ~50 ms per case (cap 2 s).
+
+## Rebuild note
+
+This repository was rebuilt from scratch in a fresh session: the previous
+entry was deleted and `main.py`, `LICENSE`, and `README.md` were rewritten
+line by line. No code was copied from any earlier submission.
