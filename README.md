@@ -34,10 +34,10 @@ whole-platform drift < 1.09, established games drifting down).
 | p03 | quiet | 0.637 |
 | p04 | normal | 0.433 |
 | p05 | normal | 0.454 |
-| p06 | normal | 0.510 |
+| p06 | normal | 0.555 |
 | p07 | viral | 0.237 |
 | p08 | viral | 0.753 |
-| p09 | viral | 0.571 |
+| p09 | viral | 0.652 |
 | p10 | none | 1.000 |
 | p11 | none | 1.000 |
 | p12 | none | 1.000 |
