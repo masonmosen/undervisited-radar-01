@@ -11,7 +11,9 @@
 # pace in the practice data is still under half of what is needed), so a
 # breakout is a bet on sustained acceleration, not on current volume.
 #
-# For each eligible game we estimate two numbers:
+# For each eligible game we estimate two numbers, from a winsorized
+# daily series (each day capped at 3x the median nonzero day, so one
+# freak day cannot fake a climb):
 #
 #   r_use   -- its daily log-growth rate, from a least-squares fit of
 #              log(daily_visits + 1) against day over the days with
@@ -32,6 +34,8 @@
 #   + the R^2 of the log-linear fit (a clean exponential climb scores
 #     above a jagged one),
 #   + a spike penalty (recent 3-day mean vs the window peak),
+#   - a fading-spike penalty (a peak day in the past that towers over
+#     its own baseline while the latest day has already decayed),
 #   - an age penalty for games older than 60 days (no practice breakout
 #     is older than 59 days; old games almost never re-accelerate).
 #
@@ -78,6 +82,7 @@ W_FAV = 0.02               # log favorites-share bonus
 W_SESS = 0.002             # per-minute session bonus (capped at 25 min)
 W_R2 = 0.10                # log-fit consistency bonus
 W_SPIKE = 0.10             # recent-mean / peak bonus
+W_FADE = 0.08              # fading one-day-spike penalty (see score_game)
 W_AGE = 0.20               # log age penalty above 60 days
 MIN_SCORE = -0.10          # picks must score above this
 
@@ -160,9 +165,26 @@ def week_medians(games):
     return median([half_growth(g) for g in eligible]), median([half_growth(g) for g in old])
 
 
+def winsorized(daily, cap_mult=3.0):
+    """Daily visits with single-day outliers capped.
+
+    A one-day spike (a game featured for a day, then fading) inflates
+    both the log-growth slope and the recent level, so the raw series
+    makes a fading spike look like sustained acceleration.  Capping
+    each day at cap_mult times the median nonzero day keeps a genuine
+    exponential climb (whose recent days sit near the cap) almost
+    intact while cutting a lone spike day down to size.
+    """
+    nonzero = [v for v in daily if v > 0]
+    if not nonzero:
+        return list(daily)
+    cap = cap_mult * median(nonzero)
+    return [v if v <= cap else cap for v in daily]
+
+
 def score_game(game):
     """Margin over the growth rate the game needs, plus staying power."""
-    daily = game["daily_visits"]
+    daily = winsorized(game["daily_visits"])
     n = len(daily)
     last3 = sum(daily[-3:]) / 3.0
     last7 = sum(daily[-7:]) / 7.0 if n >= 7 else sum(daily) / float(n)
@@ -183,6 +205,21 @@ def score_game(game):
     peak = max(daily) if daily else 0
     spike = (last3 / peak) if peak > 0 else 1.0
     score += W_SPIKE * (spike - 0.7)
+
+    # Fading-spike penalty: when the peak day sits in the past, towers
+    # over the days before it, and the latest day has already fallen
+    # well below it, the game is a one-day feature fading out, not a
+    # climb.  The penalty grows with how far the peak stands above its
+    # own baseline and with how far the last day has decayed from it.
+    raw = game["daily_visits"]
+    pk = max(raw) if raw else 0
+    if pk > 0:
+        pk_i = raw.index(pk)
+        before = [v for v in raw[:pk_i] if v > 0]
+        base = median(before) if before else 0.0
+        if pk_i < len(raw) - 1 and base > 0 and pk > 3 * base:
+            decay = raw[-1] / pk
+            score -= W_FADE * math.log(pk / base) * max(0.0, 0.8 - decay)
 
     age = game["days_since_release"]
     if age > 60:
